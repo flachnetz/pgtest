@@ -2,7 +2,9 @@ package pgtest
 
 import (
 	"bufio"
+	"fmt"
 	"io"
+	"os"
 	"runtime"
 )
 
@@ -15,6 +17,17 @@ type nopLogger struct{}
 
 func (nopLogger) Log(...any)          {}
 func (nopLogger) Logf(string, ...any) {}
+
+// Logging to a finished test panics, and a server outlives the test that started it.
+type stderrLogger struct{}
+
+func (stderrLogger) Log(args ...any) {
+	_, _ = fmt.Fprintln(os.Stderr, append([]any{"pgtest:"}, args...)...)
+}
+
+func (stderrLogger) Logf(format string, args ...any) {
+	_, _ = fmt.Fprintf(os.Stderr, "pgtest: "+format+"\n", args...)
+}
 
 func logWriter(l logger, prefix string) io.Writer {
 	reader, writer := io.Pipe()

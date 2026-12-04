@@ -2,22 +2,29 @@ package pgtest
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
-	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 
-	"errors"
-
 	"github.com/gofrs/flock"
 )
+
+// SIGINT is postgres's fast shutdown, which releases its shared memory and semaphores. A server
+// that missed it, as one that got it before it installed its handlers, is killed after a grace period.
+const stopOnEOF = `data=$1; grace=$2; shift 2; "$@" & pg=$!; read -r line; kill -INT "$pg"; (sleep "$grace"; kill -KILL "$pg") 2>/dev/null & timer=$!; wait "$pg"; kill "$timer" 2>/dev/null; rm -rf "$data"`
+
+const stopGraceSeconds = "10"
+
+const dataLockName = "pgtest.lock"
 
 func isVerbose() bool {
 	v := os.Getenv("PGTEST_VERBOSE")
@@ -25,32 +32,32 @@ func isVerbose() bool {
 }
 
 type pgProcess struct {
-	log    logger
-	port   int
-	data   string
-	lock   *flock.Flock
-	cmd    *exec.Cmd
-	config Config
-
-	childMu    sync.Mutex
-	childCount int
+	log        logger
+	port       int
+	data       string
+	lock       *flock.Flock
+	dataLock   *flock.Flock
+	cmd        *exec.Cmd
+	stopOnExit io.WriteCloser
 }
 
-// pgStart will create a new postgres process for the given postgres config.
 func pgStart(log logger, config Config) (*pgProcess, error) {
 	tempdir := os.TempDir()
 
-	data, err := prepareSnapshot(log, config)
+	data, dataLock, err := prepareSnapshot(log, config)
 	if err != nil {
 		return nil, fmt.Errorf("prepare snapshot: %w", err)
 	}
 
 	port, lock, err := lockInstancePort(tempdir)
 	if err != nil {
+		_ = dataLock.Close()
+		_ = os.RemoveAll(data)
 		return nil, fmt.Errorf("get instance port: %w", err)
 	}
 
 	args := []string{
+		"-c", stopOnEOF, "pgtest", data, stopGraceSeconds, config.Binary,
 		"-F",
 		"-D", data + "/pgdata",
 		"-p", strconv.Itoa(port),
@@ -64,81 +71,50 @@ func pgStart(log logger, config Config) (*pgProcess, error) {
 	}
 
 	instance := &pgProcess{
-		log:    log,
-		data:   data,
-		port:   port,
-		lock:   lock,
-		config: config,
-		cmd:    exec.Command(config.Binary, args...),
+		log:      log,
+		data:     data,
+		port:     port,
+		lock:     lock,
+		dataLock: dataLock,
+		cmd:      exec.Command("/bin/sh", args...),
 	}
 
 	if isVerbose() {
 		instance.cmd.Stderr = logWriter(log, "postgres")
 	}
-	modifyProcessOnSystem(instance.cmd)
+
+	// Own process group: a Ctrl-C in the terminal must not kill the shell before it cleans up.
+	instance.cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+
+	instance.stopOnExit, err = instance.cmd.StdinPipe()
+	if err != nil {
+		_ = instance.discardUnstarted()
+		return nil, fmt.Errorf("open postgres stdin: %w", err)
+	}
 
 	log.Logf("Starting new postgres instance on port %d", port)
 	if err := instance.cmd.Start(); err != nil {
-		_ = instance.Close()
-		return nil, fmt.Errorf("starting postgres process")
+		_ = instance.discardUnstarted()
+		return nil, fmt.Errorf("starting postgres process: %w", err)
 	}
 
 	return instance, nil
 }
 
-func (proc *pgProcess) Close() error {
-	proc.log.Logf("Stopping postgres instance on port %d", proc.port)
-
-	proc.stopProcess()
-
-	// the process should now be stopped. we can free the lock
-	// and let another instance run on this port.
-	if err := proc.lock.Unlock(); err != nil {
-		proc.log.Logf("could not release postgres instance lock: %s", err)
-	}
-
+func (proc *pgProcess) discardUnstarted() error {
 	if err := proc.lock.Close(); err != nil {
 		proc.log.Logf("could not close postgres instance lock: %s", err)
 	}
 
-	// remove the process data
-	err := os.RemoveAll(proc.data)
-	if err != nil {
+	if err := proc.dataLock.Close(); err != nil {
+		proc.log.Logf("could not close postgres data lock: %s", err)
+	}
+
+	if err := os.RemoveAll(proc.data); err != nil {
 		return fmt.Errorf("cleanup pgdata: %w", err)
 	}
 
 	return nil
-}
-
-// stopProcess sends SIGINT to the postgres process group for fast shutdown,
-// then falls back to SIGKILL if it doesn't exit within 10 seconds. Fast
-// shutdown (SIGINT) lets postgres clean up IPC resources (shared memory,
-// semaphores). SIGKILL should be avoided as it prevents IPC cleanup.
-func (proc *pgProcess) stopProcess() {
-	if proc.cmd.Process == nil {
-		return
-	}
-
-	pgid, err := syscall.Getpgid(proc.cmd.Process.Pid)
-	if err != nil {
-		_ = proc.cmd.Wait()
-		return
-	}
-
-	_ = syscall.Kill(-pgid, syscall.SIGINT)
-
-	done := make(chan struct{})
-	go func() {
-		_ = proc.cmd.Wait()
-		close(done)
-	}()
-
-	select {
-	case <-done:
-	case <-time.After(10 * time.Second):
-		_ = syscall.Kill(-pgid, syscall.SIGKILL)
-		_ = proc.cmd.Wait()
-	}
 }
 
 func (proc *pgProcess) dns(dbname string) string {
@@ -148,39 +124,50 @@ func (proc *pgProcess) dns(dbname string) string {
 	)
 }
 
-func prepareSnapshot(log logger, config Config) (string, error) {
+func prepareSnapshot(log logger, config Config) (string, *flock.Flock, error) {
 	lockfile := filepath.Join(config.Workdir, "snapshots.lock")
 
-	// open the lock file
 	lock := flock.New(lockfile)
 	defer func() { _ = lock.Close() }()
 
-	// get an actual lock
 	if err := lock.Lock(); err != nil {
-		return "", fmt.Errorf("getting lockfile")
+		return "", nil, fmt.Errorf("getting lockfile")
 	}
 
 	defer func() { _ = lock.Unlock() }()
 
-	// check for files
-	f := os.DirFS(config.Workdir)
-
-	entries, err := fs.ReadDir(f, ".")
+	maxIndex, err := sweepSnapshots(log, config.Workdir)
 	if err != nil {
-		return "", fmt.Errorf("read directory")
+		return "", nil, err
 	}
 
-	var maxIndex int
+	data := filepath.Join(config.Workdir, fmt.Sprintf("pgtest-%d", maxIndex+1))
+
+	log.Logf("Setup pgdata at %q", data)
+	if err := exec.Command("cp", "-r", config.Snapshot, data).Run(); err != nil {
+		return "", nil, fmt.Errorf("copy snapshot to %q: %w", data, err)
+	}
+
+	dataLock := flock.New(filepath.Join(data, dataLockName))
+	if err := dataLock.Lock(); err != nil {
+		_ = os.RemoveAll(data)
+		return "", nil, fmt.Errorf("lock pgdata %q: %w", data, err)
+	}
+
+	return data, dataLock, nil
+}
+
+func sweepSnapshots(log logger, workdir string) (maxIndex int, err error) {
+	entries, err := fs.ReadDir(os.DirFS(workdir), ".")
+	if err != nil {
+		return 0, fmt.Errorf("read directory")
+	}
 
 	pName := regexp.MustCompile("pgtest-([0-9]+)")
 
 	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
-		}
-
 		match := pName.FindStringSubmatch(entry.Name())
-		if match == nil {
+		if !entry.IsDir() || match == nil {
 			continue
 		}
 
@@ -192,23 +179,22 @@ func prepareSnapshot(log logger, config Config) (string, error) {
 			continue
 		}
 
-		if time.Since(info.ModTime()) > 10*time.Minute {
-			snapshot := filepath.Join(config.Workdir, entry.Name())
-
-			// found an old snapshot to cleanup
+		snapshot := filepath.Join(workdir, entry.Name())
+		if time.Since(info.ModTime()) > 10*time.Minute && !inUse(snapshot) {
 			log.Logf("Removing old snapshot at %q", snapshot)
 			_ = os.RemoveAll(snapshot)
 		}
 	}
 
-	data := filepath.Join(config.Workdir, fmt.Sprintf("pgtest-%d", maxIndex+1))
+	return maxIndex, nil
+}
 
-	log.Logf("Setup pgdata at %q", data)
-	if err := exec.Command("cp", "-r", config.Snapshot, data).Run(); err != nil {
-		return "", fmt.Errorf("copy snapshot to %q: %w", data, err)
-	}
+func inUse(data string) bool {
+	lock := flock.New(filepath.Join(data, dataLockName))
+	defer func() { _ = lock.Close() }()
 
-	return data, nil
+	locked, err := lock.TryLock()
+	return err == nil && !locked
 }
 
 func lockInstancePort(tempdir string) (int, *flock.Flock, error) {
@@ -240,22 +226,7 @@ type pgInstance struct {
 	proc   *pgProcess
 }
 
-// Instance returns a new child instance for this process.
 func (proc *pgProcess) Instance(ctx context.Context) (*pgInstance, error) {
-	// temporarily register us as a new child
-	proc.childMu.Lock()
-	proc.childCount++
-	proc.childMu.Unlock()
-
-	cleanup := true
-	defer func() {
-		if cleanup {
-			proc.childMu.Lock()
-			proc.childCount--
-			proc.childMu.Unlock()
-		}
-	}()
-
 	db, err := connect(ctx, proc.log, proc.dns("postgres"))
 	if err != nil {
 		return nil, fmt.Errorf("connect to master instance: %w", err)
@@ -268,36 +239,10 @@ func (proc *pgProcess) Instance(ctx context.Context) (*pgInstance, error) {
 		return nil, fmt.Errorf("create child database: %w", err)
 	}
 
-	inst := pgInstance{
-		URL:    proc.dns(dbname),
-		proc:   proc,
-		dbname: dbname,
-	}
-
-	// success, register us as a new child, will be released in Close()
-	proc.childMu.Lock()
-	proc.childCount++
-	proc.childMu.Unlock()
-
-	return &inst, nil
+	return &pgInstance{URL: proc.dns(dbname), proc: proc, dbname: dbname}, nil
 }
 
 func (inst *pgInstance) Close() error {
-	inst.proc.childMu.Lock()
-	inst.proc.childCount--
-	lastChild := inst.proc.childCount == 0
-	inst.proc.childMu.Unlock()
-
-	if lastChild {
-		removeFromCache(inst.proc.config)
-		inst.proc.stopProcess()
-		_ = inst.proc.lock.Unlock()
-		_ = inst.proc.lock.Close()
-		_ = os.RemoveAll(inst.proc.data)
-		return nil
-	}
-
-	// Drop the database in the background to avoid blocking the test.
 	parentUrl := inst.proc.dns("postgres")
 	log := inst.proc.log
 	dbname := inst.dbname
