@@ -26,7 +26,7 @@ func ConnectionString(t testing.TB) string {
 		t.Fatalf("Could not prepare postgres installation: %s", err)
 	}
 
-	pg, err := newInstance(t.Context(), t, config)
+	pg, err := newInstance(t.Context(), config)
 	if err != nil {
 		t.Fatalf("Failed to start postgres: %s", err)
 	}
@@ -79,15 +79,17 @@ func ConnectWithSetup(t testing.TB, setup SetupFunc) *sql.DB {
 var procsMu sync.Mutex
 var procs = map[Config]*pgProcess{}
 
-func newInstance(ctx context.Context, log logger, config Config) (*pgInstance, error) {
-	if !isVerbose() {
-		log = nopLogger{}
-	}
+func newInstance(ctx context.Context, config Config) (*pgInstance, error) {
 	procsMu.Lock()
 	defer procsMu.Unlock()
 
 	proc, ok := procs[config]
 	if !ok {
+		var log logger = nopLogger{}
+		if isVerbose() {
+			log = stderrLogger{}
+		}
+
 		var err error
 
 		proc, err = pgStart(log, config)
@@ -99,12 +101,4 @@ func newInstance(ctx context.Context, log logger, config Config) (*pgInstance, e
 	}
 
 	return proc.Instance(ctx)
-}
-
-// removeFromCache removes the given config's process from the cache so it
-// can be cleaned up when the last child closes.
-func removeFromCache(config Config) {
-	procsMu.Lock()
-	delete(procs, config)
-	procsMu.Unlock()
 }
