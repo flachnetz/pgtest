@@ -18,12 +18,9 @@ import (
 	"github.com/gofrs/flock"
 )
 
-// stopOnEOF runs postgres in the background, waits for EOF on stdin, then stops postgres with a
-// fast shutdown (SIGINT, which releases its shared memory and semaphores) and removes the data
-// directory. Arguments: data directory, postgres binary, postgres arguments.
+// SIGINT is postgres's fast shutdown, which releases its shared memory and semaphores.
 const stopOnEOF = `data=$1; shift; "$@" & pg=$!; read -r line; kill -INT "$pg"; wait "$pg"; rm -rf "$data"`
 
-// dataLockName is a file in each data directory, locked while a test binary uses the server.
 const dataLockName = "pgtest.lock"
 
 func isVerbose() bool {
@@ -32,20 +29,15 @@ func isVerbose() bool {
 }
 
 type pgProcess struct {
-	log      logger
-	port     int
-	data     string
-	lock     *flock.Flock
-	dataLock *flock.Flock
-	cmd      *exec.Cmd
-
-	// stdin is never written to or closed: the kernel closes it when this process exits, and the
-	// EOF makes stopOnEOF stop the server.
-	stdin io.WriteCloser
+	log        logger
+	port       int
+	data       string
+	lock       *flock.Flock
+	dataLock   *flock.Flock
+	cmd        *exec.Cmd
+	stopOnExit io.WriteCloser
 }
 
-// pgStart will create a new postgres process for the given postgres config. The process runs
-// until the test binary exits, however it exits.
 func pgStart(log logger, config Config) (*pgProcess, error) {
 	tempdir := os.TempDir()
 
@@ -91,23 +83,22 @@ func pgStart(log logger, config Config) (*pgProcess, error) {
 	// Own process group: a Ctrl-C in the terminal must not kill the shell before it cleans up.
 	instance.cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
-	instance.stdin, err = instance.cmd.StdinPipe()
+	instance.stopOnExit, err = instance.cmd.StdinPipe()
 	if err != nil {
-		_ = instance.Close()
+		_ = instance.discardUnstarted()
 		return nil, fmt.Errorf("open postgres stdin: %w", err)
 	}
 
 	log.Logf("Starting new postgres instance on port %d", port)
 	if err := instance.cmd.Start(); err != nil {
-		_ = instance.Close()
+		_ = instance.discardUnstarted()
 		return nil, fmt.Errorf("starting postgres process: %w", err)
 	}
 
 	return instance, nil
 }
 
-// Close releases the locks and data of a process that did not start.
-func (proc *pgProcess) Close() error {
+func (proc *pgProcess) discardUnstarted() error {
 	if err := proc.lock.Close(); err != nil {
 		proc.log.Logf("could not close postgres instance lock: %s", err)
 	}
@@ -130,8 +121,6 @@ func (proc *pgProcess) dns(dbname string) string {
 	)
 }
 
-// prepareSnapshot copies the snapshot to a new data directory and returns it with its data lock
-// held.
 func prepareSnapshot(log logger, config Config) (string, *flock.Flock, error) {
 	lockfile := filepath.Join(config.Workdir, "snapshots.lock")
 
@@ -165,15 +154,11 @@ func prepareSnapshot(log logger, config Config) (string, *flock.Flock, error) {
 	return data, dataLock, nil
 }
 
-// sweepSnapshots removes the data directories older than 10 minutes whose data lock is free, as
-// their test binary is gone, and returns the highest directory index in workdir.
-func sweepSnapshots(log logger, workdir string) (int, error) {
+func sweepSnapshots(log logger, workdir string) (maxIndex int, err error) {
 	entries, err := fs.ReadDir(os.DirFS(workdir), ".")
 	if err != nil {
 		return 0, fmt.Errorf("read directory")
 	}
-
-	var maxIndex int
 
 	pName := regexp.MustCompile("pgtest-([0-9]+)")
 
@@ -201,7 +186,6 @@ func sweepSnapshots(log logger, workdir string) (int, error) {
 	return maxIndex, nil
 }
 
-// inUse reports whether a test binary holds the data lock of the data directory.
 func inUse(data string) bool {
 	lock := flock.New(filepath.Join(data, dataLockName))
 	defer func() { _ = lock.Close() }()
@@ -239,7 +223,6 @@ type pgInstance struct {
 	proc   *pgProcess
 }
 
-// Instance creates a new database in this process's server.
 func (proc *pgProcess) Instance(ctx context.Context) (*pgInstance, error) {
 	db, err := connect(ctx, proc.log, proc.dns("postgres"))
 	if err != nil {
@@ -256,8 +239,6 @@ func (proc *pgProcess) Instance(ctx context.Context) (*pgInstance, error) {
 	return &pgInstance{URL: proc.dns(dbname), proc: proc, dbname: dbname}, nil
 }
 
-// Close drops the database in the background to avoid blocking the test. The server keeps
-// running for the next test.
 func (inst *pgInstance) Close() error {
 	parentUrl := inst.proc.dns("postgres")
 	log := inst.proc.log

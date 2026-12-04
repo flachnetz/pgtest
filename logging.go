@@ -18,8 +18,7 @@ type nopLogger struct{}
 func (nopLogger) Log(...any)          {}
 func (nopLogger) Logf(string, ...any) {}
 
-// stderrLogger writes to the test binary's stderr. A server outlives the test that started it,
-// and logging to a finished test panics.
+// Logging to a finished test panics, and a server outlives the test that started it.
 type stderrLogger struct{}
 
 func (stderrLogger) Log(args ...any) {

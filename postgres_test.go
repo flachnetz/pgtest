@@ -111,7 +111,7 @@ func TestFailedStartFreesLocksAndData(t *testing.T) {
 	require.NoError(t, err)
 
 	proc := &pgProcess{log: nopLogger{}, port: port, data: data, lock: lock, dataLock: dataLock}
-	require.NoError(t, proc.Close())
+	require.NoError(t, proc.discardUnstarted())
 
 	require.NoDirExists(t, data)
 	free, err := lock.TryLock()
