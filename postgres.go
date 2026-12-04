@@ -18,8 +18,11 @@ import (
 	"github.com/gofrs/flock"
 )
 
-// SIGINT is postgres's fast shutdown, which releases its shared memory and semaphores.
-const stopOnEOF = `data=$1; shift; "$@" & pg=$!; read -r line; kill -INT "$pg"; wait "$pg"; rm -rf "$data"`
+// SIGINT is postgres's fast shutdown, which releases its shared memory and semaphores. A server
+// that missed it, as one that got it before it installed its handlers, is killed after a grace period.
+const stopOnEOF = `data=$1; grace=$2; shift 2; "$@" & pg=$!; read -r line; kill -INT "$pg"; (sleep "$grace"; kill -KILL "$pg") 2>/dev/null & timer=$!; wait "$pg"; kill "$timer" 2>/dev/null; rm -rf "$data"`
+
+const stopGraceSeconds = "10"
 
 const dataLockName = "pgtest.lock"
 
@@ -54,7 +57,7 @@ func pgStart(log logger, config Config) (*pgProcess, error) {
 	}
 
 	args := []string{
-		"-c", stopOnEOF, "pgtest", data, config.Binary,
+		"-c", stopOnEOF, "pgtest", data, stopGraceSeconds, config.Binary,
 		"-F",
 		"-D", data + "/pgdata",
 		"-p", strconv.Itoa(port),

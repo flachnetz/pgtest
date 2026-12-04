@@ -120,6 +120,36 @@ func TestFailedStartFreesLocksAndData(t *testing.T) {
 	require.NoError(t, lock.Close())
 }
 
+func TestWrapperKillsAServerThatIgnoresSIGINT(t *testing.T) {
+	data := t.TempDir()
+	ready := filepath.Join(t.TempDir(), "ready")
+
+	server := []string{"/bin/sh", "-c", `trap "" INT; : > "$1"; exec sleep 60`, "server", ready}
+	cmd := exec.Command("/bin/sh", append([]string{"-c", stopOnEOF, "pgtest", data, "1"}, server...)...)
+	stdin, err := cmd.StdinPipe()
+	require.NoError(t, err)
+	require.NoError(t, cmd.Start())
+
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(ready)
+		return err == nil
+	}, 5*time.Second, 10*time.Millisecond, "the server never started")
+	require.NoError(t, stdin.Close())
+
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+
+	select {
+	case err := <-exited:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		_ = cmd.Process.Kill()
+		t.Fatal("the wrapper still waits for a server that ignores SIGINT")
+	}
+
+	require.NoDirExists(t, data)
+}
+
 func Benchmark_PostgresStartup(b *testing.B) {
 	Connect(b)
 
